@@ -120,9 +120,7 @@ def handle_callback(state: str, code: str) -> dict:
     snippet = items[0]["snippet"]
     channel_id = items[0]["id"]
 
-    expiry_iso = None
-    if creds.expiry:
-        expiry_iso = creds.expiry.astimezone(timezone.utc).isoformat()
+    expiry_iso = _format_expiry(creds.expiry)
 
     # Reconnect: delete any prior row for this user so we never carry stale
     # refresh tokens around. (The unique index on user_id also enforces this.)
@@ -164,9 +162,7 @@ def _load_credentials(user_id: str, account_id: str) -> tuple[Credentials, dict]
         raise ValueError("YouTube account not found")
     row = res.data
 
-    expiry = None
-    if row.get("expiry"):
-        expiry = datetime.fromisoformat(row["expiry"].replace("Z", "+00:00"))
+    expiry = _parse_expiry(row.get("expiry"))
 
     creds = Credentials(
         token=row.get("access_token"),
@@ -181,14 +177,41 @@ def _load_credentials(user_id: str, account_id: str) -> tuple[Credentials, dict]
 
 
 def _save_credentials(account_id: str, creds: Credentials) -> None:
-    expiry_iso = creds.expiry.astimezone(timezone.utc).isoformat() if creds.expiry else None
     supabase.table("youtube_accounts").update({
         "access_token": creds.token,
         "refresh_token": creds.refresh_token or None,
         "token_uri": creds.token_uri,
         "scopes": " ".join(creds.scopes or []),
-        "expiry": expiry_iso,
+        "expiry": _format_expiry(creds.expiry),
     }).eq("id", account_id).execute()
+
+
+def _parse_expiry(value) -> datetime | None:
+    """Parse an ISO-8601 expiry string from the DB into a tz-aware UTC datetime.
+
+    Tolerates both 'Z' suffix and explicit offsets. Returns None for empty/None.
+    """
+    if not value:
+        return None
+    s = str(value)
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        # Stored without a tz — treat as UTC. This is the safe default because
+        # Google always returns UTC; the original column was timestamptz, so
+        # values from the DB are usually already aware.
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _format_expiry(dt) -> str | None:
+    """Serialize a datetime to a UTC ISO-8601 string with a 'Z' suffix."""
+    if not dt:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def refresh_if_needed(user_id: str, account_id: str) -> Credentials:
@@ -200,7 +223,7 @@ def refresh_if_needed(user_id: str, account_id: str) -> Credentials:
     needs_refresh = (
         not creds.valid
         or not creds.expiry
-        or creds.expiry <= datetime.now(timezone.utc) + timedelta(minutes=5)
+        or creds.expiry.astimezone(timezone.utc) <= datetime.now(timezone.utc) + timedelta(minutes=5)
     )
     if needs_refresh:
         creds.refresh(Request())
