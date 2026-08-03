@@ -304,11 +304,19 @@ def _ffmpeg_binary() -> str:
 
 def _download_with_ytdlp(link: str, out_path: str) -> None:
     """Run yt-dlp as a subprocess, outputting to out_path. Validates
-    duration against the cap; raises with a friendly message if exceeded."""
+    duration against the cap; raises with a friendly message if exceeded.
+
+    `--recode-video mp4` is the key flag: it forces yt-dlp to remux whatever
+    the source delivers (webm, mkv, fragmented mp4) into a clean mp4 with
+    moov-at-start. Without it, files named .mp4 can actually be webm or
+    partial downloads, and the downstream ffmpeg step fails with
+    'moov atom not found'.
+    """
     cmd = ["yt-dlp", "--no-playlist", "--no-warnings",
            "--match-filter", f"duration < {DURATION_CAP_SECONDS}",
            *_format_selector(link),
            "--merge-output-format", "mp4",
+           "--recode-video", "mp4",
            "-o", out_path,
            link]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -319,6 +327,51 @@ def _download_with_ytdlp(link: str, out_path: str) -> None:
         raise RuntimeError(
             "yt-dlp failed: " + (" | ".join(tail) or f"exit {proc.returncode}")
         )
+    # Validate the output is real video data before handing it to ffmpeg.
+    # On a partial download or a format that didn't actually remux, the
+    # file is either empty or has no moov atom, and ffmpeg's remux step
+    # will fail with a cryptic error. Probe it first and fail loud here.
+    if not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
+        raise RuntimeError(
+            f"yt-dlp produced an empty or missing file at {out_path}"
+        )
+    if _has_moov_atom(out_path):
+        return  # looks good
+    # No moov atom — try a remux in place via ffmpeg. If that fails, raise.
+    fixed_path = out_path + ".fixed.mp4"
+    ffmpeg = _ffmpeg_binary()
+    r = subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error",
+         "-i", out_path, "-c", "copy", "-movflags", "+faststart", fixed_path],
+        capture_output=True, text=True, timeout=300,
+    )
+    if r.returncode != 0 or not _has_moov_atom(fixed_path):
+        raise RuntimeError(
+            "yt-dlp output is not a valid mp4 (no moov atom and ffmpeg "
+            "couldn't recover). The source video may be DRM-protected, "
+            "geo-restricted, or in a format yt-dlp can't handle. "
+            "yt-dlp stderr tail: " + (
+                " | ".join((proc.stderr or "").strip().splitlines()[-3:])
+                or "(empty)"
+            )
+        )
+    # Replace the bad file with the fixed one.
+    os.replace(fixed_path, out_path)
+
+
+def _has_moov_atom(path: str) -> bool:
+    """Return True if the file starts with the 'ftyp' box followed by 'moov'.
+
+    Cheap probe — reads the first 64 KB and looks for the literal 'moov'
+    box marker. False positives are possible (an 'moov' mention in metadata)
+    but in practice this is reliable enough to gate on.
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64 * 1024)
+    except OSError:
+        return False
+    return b"ftyp" in head[:32] and b"moov" in head
 
 
 def _ffmpeg_remux(in_path: str, out_path: str) -> None:
