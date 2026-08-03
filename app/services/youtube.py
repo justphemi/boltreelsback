@@ -16,6 +16,7 @@ Notes
 """
 import os
 import secrets
+import shutil
 import subprocess
 import tempfile
 from datetime import datetime, timezone, timedelta
@@ -42,6 +43,40 @@ SCOPES = settings.YOUTUBE_UPLOAD_SCOPES.split()
 STATE_TTL = timedelta(minutes=10)
 DURATION_CAP_SECONDS = 600  # 10 minutes — bounds memory + ephemeral disk
 SPOOL_MAX_BYTES = 8 * 1024 * 1024  # 8 MB before spilling to /tmp
+
+
+def _ensure_ffmpeg() -> None:
+    """Make sure the static-ffmpeg binary is on PATH for subprocess calls.
+
+    Idempotent: add_paths() is a no-op after the first call. The package
+    extracts the binary to a private dir under the active user/site-packages
+    and updates os.environ['PATH'] so that `ffmpeg` is callable from any
+    subprocess. We bind the result to a module-level path so subprocess calls
+    use the explicit absolute path (more robust than relying on PATH lookup
+    in cold-start scenarios).
+    """
+    global _FFMPEG_BIN
+    if _FFMPEG_BIN:
+        return
+    try:
+        import static_ffmpeg
+        static_ffmpeg.add_paths()  # mutates os.environ['PATH']
+    except Exception as e:
+        raise RuntimeError(
+            "ffmpeg is not available. The static-ffmpeg package should have "
+            f"installed it at pip-install time, but it failed: {e}"
+        ) from e
+    found = shutil.which("ffmpeg")
+    if not found:
+        raise RuntimeError(
+            "static-ffmpeg installed but `ffmpeg` is not on PATH after "
+            "add_paths(). Check that the package extracted the binary."
+        )
+    _FFMPEG_BIN = found
+
+
+_FFMPEG_BIN = None
+_ensure_ffmpeg()  # run at import time
 
 
 def build_auth_url(user_id: str) -> str:
@@ -187,21 +222,30 @@ def _save_credentials(account_id: str, creds: Credentials) -> None:
 
 
 def _parse_expiry(value) -> datetime | None:
-    """Parse an ISO-8601 expiry string from the DB into a tz-aware UTC datetime.
+    """Parse an ISO-8601 expiry string from the DB into a naive UTC datetime.
 
-    Tolerates both 'Z' suffix and explicit offsets. Returns None for empty/None.
+    google-auth's Credentials.expired property compares self.expiry against
+    datetime.utcnow() (a naive datetime), so we MUST return a naive UTC
+    datetime here. If we returned a tz-aware one, every .valid / .expired /
+    .refresh check would raise 'can't compare offset-naive and offset-aware'.
+
+    Tolerates both 'Z' suffix and explicit offsets. Returns None for empty/None
+    or unparseable values (we'd rather treat it as 'no expiry' and let
+    google-auth try to refresh than crash the request).
     """
-    if not value:
+    if value is None:
         return None
-    s = str(value)
+    s = str(value).strip()
+    if not s or s.lower() in ("none", "null", "nil"):
+        return None
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
-    dt = datetime.fromisoformat(s)
-    if dt.tzinfo is None:
-        # Stored without a tz — treat as UTC. This is the safe default because
-        # Google always returns UTC; the original column was timestamptz, so
-        # values from the DB are usually already aware.
-        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(s)
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
 
 
@@ -223,7 +267,7 @@ def refresh_if_needed(user_id: str, account_id: str) -> Credentials:
     needs_refresh = (
         not creds.valid
         or not creds.expiry
-        or creds.expiry.astimezone(timezone.utc) <= datetime.now(timezone.utc) + timedelta(minutes=5)
+        or creds.expiry <= datetime.utcnow() + timedelta(minutes=5)
     )
     if needs_refresh:
         creds.refresh(Request())
@@ -248,20 +292,14 @@ def _format_selector(link: str) -> list[str]:
 
 
 def _ffmpeg_binary() -> str:
-    """Return the path to the ffmpeg binary from static-ffmpeg."""
-    try:
-        import static_ffmpeg
-        path = static_ffmpeg.get()
-        # static_ffmpeg.get() returns (ffmpeg_path, ffprobe_path) in some
-        # versions, or just a path in others. Handle both.
-        if isinstance(path, (list, tuple)):
-            return path[0]
-        return path
-    except Exception as e:
-        raise RuntimeError(
-            "ffmpeg is not available. The static-ffmpeg package should have "
-            f"installed it at pip-install time, but it failed: {e}"
-        ) from e
+    """Return the absolute path to the static-ffmpeg-installed ffmpeg binary.
+
+    _ensure_ffmpeg() runs at module import time and caches the resolved path
+    in _FFMPEG_BIN. We use the absolute path (not just "ffmpeg") so subprocess
+    doesn't depend on PATH lookup at call time.
+    """
+    _ensure_ffmpeg()  # idempotent
+    return _FFMPEG_BIN
 
 
 def _download_with_ytdlp(link: str, out_path: str) -> None:
